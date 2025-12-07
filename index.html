@@ -1,0 +1,541 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Dino Runner — Never Die (HTML5)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    html,body { height:100%; margin:0; background:#f0f6fb; font-family:system-ui,Segoe UI,Roboto,Arial }
+    #gameCanvas { display:block; margin:0 auto; background: linear-gradient(#87CEFA,#cfe9ff 60%); box-shadow:0 6px 24px rgba(0,0,0,0.15); touch-action: manipulation; }
+    #ui { text-align:center; margin-top:8px; color:#333 }
+    .small { font-size:13px; color:#555 }
+    button { padding:8px 12px; border-radius:6px; border:0; background:#1f8ceb; color:#fff; cursor:pointer }
+    button:hover { background:#1876c6 }
+    #overlay {
+      position:fixed; left:0; top:0; right:0; bottom:0; display:flex; align-items:center; justify-content:center;
+      pointer-events:none;
+    }
+    #startBox {
+      pointer-events:auto;
+      background: rgba(255,255,255,0.95);
+      padding:18px 22px; border-radius:12px; box-shadow:0 6px 20px rgba(0,0,0,0.12);
+      text-align:center;
+    }
+    #startBox button { margin-top:10px; }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" width="900" height="260" aria-label="Dino Runner game"></canvas>
+  <div id="ui">
+    <div id="score">Score: 0 &nbsp; • &nbsp; High: 0</div>
+    <div class="small">Controls: Space / ↑ / Tap to jump. Dinosaur never dies. Reach distance to see the ending.</div>
+    <div style="margin-top:6px"><button id="restartBtn">Restart</button></div>
+  </div>
+
+  <div id="overlay">
+    <div id="startBox" role="dialog" aria-modal="true" aria-label="Start game">
+      <div style="font-weight:600; font-size:18px; margin-bottom:6px">Dino Runner</div>
+      <div class="small">Click or press Space/Up to start. First interaction also enables audio.</div>
+      <div style="margin-top:8px">
+        <button id="startBtn">Start</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // Constants (physics in pixels & seconds)
+  const W = canvas.width, H = canvas.height;
+  const GROUND_Y = H - 50;
+
+  // Tuned physics values (px / s units)
+  const GRAVITY = 2200;   // px/s^2
+  const FLAP = -720;      // initial jump velocity (px/s)
+  const BASE_SPEED = 320; // px/s
+  const FINAL_DISTANCE = 3000; // px to trigger cutscene
+
+  // Game state
+  let running = false; // start paused, wait for first interaction
+  let lastTime = performance.now();
+  let obstacles = [];
+  let particles = [];
+  let spawnTimer = 0; // seconds
+  let distance = 0; // px
+  let speed = BASE_SPEED; // px/s
+  let score = 0;
+  let high = localStorage.getItem('dinoHigh') ? Number(localStorage.getItem('dinoHigh')) : 0;
+  let finalTriggered = false;
+  let cutsceneProgress = 0;
+
+  // Dino player
+  const dino = {
+    x: 80,
+    y: GROUND_Y - 40,
+    w: 44,
+    h: 40,
+    vy: 0,
+    onGround: true,
+    frame: 0,
+    frameTimer: 0,
+    wobble: 0
+  };
+
+  // Audio
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const audio = AudioCtx ? new AudioCtx() : null;
+  let audioReady = false;
+  function ensureAudio() {
+    if (!audio || audioReady) return;
+    // try to resume context (some browsers require user gesture)
+    if (audio.state === 'suspended' && typeof audio.resume === 'function') {
+      audio.resume().then(() => { audioReady = true; }).catch(()=>{ audioReady = true; });
+    } else {
+      audioReady = true;
+    }
+  }
+  function playTone(freq, duration = 0.06, type = 'sine') {
+    if (!audio) return;
+    try {
+      const o = audio.createOscillator();
+      const g = audio.createGain();
+      o.type = type;
+      o.frequency.value = freq;
+      o.connect(g);
+      g.connect(audio.destination);
+      const now = audio.currentTime;
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.exponentialRampToValueAtTime(0.12, now + 0.01);
+      o.start(now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      o.stop(now + duration + 0.02);
+    } catch (e) {}
+  }
+
+  // Input
+  let pointerDown = false;
+  function jump() {
+    if (!running || finalTriggered) return;
+    if (dino.onGround) {
+      dino.vy = FLAP;
+      dino.onGround = false;
+      createParticle(dino.x + dino.w/2, dino.y + dino.h, 8, '#999');
+      playTone(880, 0.03);
+    }
+  }
+  window.addEventListener('keydown', e => {
+    if (e.code === 'Space' || e.code === 'ArrowUp') {
+      e.preventDefault();
+      if (!running) startGame();
+      jump();
+    }
+    if (e.key === 'r' || e.key === 'R') restart();
+  });
+  canvas.addEventListener('pointerdown', e => {
+    if (!running) startGame();
+    jump();
+    pointerDown = true;
+  });
+  canvas.addEventListener('pointerup', () => pointerDown = false);
+  document.getElementById('restartBtn').addEventListener('click', () => {
+    restart();
+    startGame();
+  });
+
+  // Start button / overlay
+  const overlay = document.getElementById('overlay');
+  document.getElementById('startBtn').addEventListener('click', () => {
+    startGame();
+  });
+
+  function startGame() {
+    ensureAudio();
+    running = true;
+    overlay.style.display = 'none';
+  }
+
+  // Obstacles: cactus and bird
+  function spawnObstacle() {
+    const t = Math.random() < 0.6 ? 'cactus' : 'bird';
+    if (t === 'cactus') {
+      const h = 28 + Math.random()*36;
+      obstacles.push({
+        type:'cactus',
+        x: W + 40,
+        y: GROUND_Y - h,
+        w: 22,
+        h: h,
+        passed:false
+      });
+    } else {
+      const alt = [GROUND_Y - 110, GROUND_Y - 70, GROUND_Y - 140][Math.floor(Math.random()*3)];
+      obstacles.push({
+        type:'bird',
+        x: W + 40,
+        y: alt,
+        w: 36,
+        h: 24,
+        bob: Math.random()*Math.PI*2
+      });
+    }
+  }
+
+  // Utilities
+  function rectsIntersect(a,b){
+    return !(a.x + a.w < b.x || a.x > b.x + b.w || a.y + a.h < b.y || a.y > b.y + b.h);
+  }
+
+  // Particle effects (life in seconds)
+  function createParticle(x,y,count, color){
+    for(let i=0;i<count;i++){    
+      particles.push({
+        x, y,
+        vx: (Math.random()-0.5)*140,
+        vy: - (80 + Math.random()*160),
+        life: 0.4 + Math.random()*0.6, // seconds
+        color
+      });
+    }
+  }
+
+  // Main update loop (dt in seconds)
+  function update(dt) {
+    if (!running) return;
+
+    if (finalTriggered) {
+      // run cutscene timeline
+      cutsceneProgress += dt;
+      if (cutsceneProgress > 6) {
+        running = false; // keep ended until restart
+      }
+      return;
+    }
+
+    // accelerate distance
+    distance += speed * dt;
+    score = Math.floor(distance / 10);
+    if (score > high) {
+      high = score;
+      localStorage.setItem('dinoHigh', high);
+    }
+
+    // spawn obstacles occasionally (spawnTimer in seconds)
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnObstacle();
+      // base interval ~0.9..1.9 seconds, slight reduction with distance
+      const reduction = Math.min(distance / 1200, 0.6);
+      spawnTimer = 0.9 + Math.random()*1.0 - reduction;
+      spawnTimer = Math.max(0.45, spawnTimer); // clamp minimum gap
+    }
+
+    // update dino physics
+    dino.vy += GRAVITY * dt;
+    dino.y += dino.vy * dt;
+    if (dino.y + dino.h >= GROUND_Y) {
+      dino.y = GROUND_Y - dino.h;
+      dino.vy = 0;
+      if (!dino.onGround) {
+        dino.onGround = true;
+        // landing dust
+        createParticle(dino.x + 10, dino.y + dino.h, 8, '#b3b3b3');
+        playTone(440, 0.03, 'sine');
+      }
+    } else {
+      dino.onGround = false;
+    }
+
+    // animation frames (frame switch every ~0.12s)
+    dino.frameTimer += dt;
+    if (dino.frameTimer > 0.12) { dino.frame = (dino.frame + 1) % 2; dino.frameTimer = 0; }
+
+    // obstacles move and collision
+    for (let i = obstacles.length -1; i>=0; i--) {
+      const o = obstacles[i];
+      o.x -= speed * dt;
+      if (o.type === 'bird') {
+        o.bob += dt * 6;
+        o.y += Math.sin(o.bob) * 0.8;
+      }
+      // mark passed
+      if (!o.passed && o.x + o.w < dino.x) {
+        o.passed = true;
+        playTone(1320, 0.02);
+      }
+      // collision detection using a smaller hitbox
+      const a = { x: dino.x + 6, y: dino.y + 6, w: dino.w - 12, h: dino.h - 10 };
+      const b = { x: o.x, y: o.y, w: o.w, h: o.h };
+      if (rectsIntersect(a,b)) {
+        // wobble, push back, penalty
+        dino.wobble = 18;
+        dino.x = Math.max(20, dino.x - 12);
+        distance = Math.max(0, distance - 120); // penalty
+        createParticle(dino.x + dino.w/2, dino.y + dino.h/2, 12, '#ff6b6b');
+        playTone(240, 0.12, 'square');
+        // remove obstacle
+        obstacles.splice(i,1);
+        continue;
+      }
+      if (o.x + o.w < -50) obstacles.splice(i,1);
+    }
+
+    // particles update
+    for (let i = particles.length -1; i>=0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 1200 * dt; // gravity-ish
+      p.life -= dt;
+      if (p.life <= 0) particles.splice(i,1);
+    }
+
+    // slowly increase speed based on distance
+    speed = BASE_SPEED + Math.min(distance / 1200 * 120, 720); // speed grows moderately
+
+    // finalize: check if reached final distance
+    if (distance >= FINAL_DISTANCE) {
+      finalTriggered = true;
+      playTone(520, 0.25, 'sawtooth');
+      cutsceneProgress = 0;
+    }
+  }
+
+  // Draw utilities
+  function draw(nowMs) {
+    // background sky
+    ctx.clearRect(0,0,W,H);
+    // gradient sky
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0, '#87CEFA');
+    g.addColorStop(1, '#cfe9ff');
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,W,H);
+
+    // sun
+    ctx.fillStyle = '#FFD97D';
+    ctx.beginPath();
+    ctx.arc(W - 80, 60, 28, 0, Math.PI*2);
+    ctx.fill();
+
+    // clouds (simple)
+    for (let i=0;i<4;i++){
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      const cx = 80 + ((i*230 + ((distance/6) % 230)) % (W+120)) - 60;
+      ctx.beginPath();
+      ctx.ellipse(cx, 60 + (i%2)*8, 42, 18, 0, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // ground
+    ctx.fillStyle = '#e9e9e9';
+    ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+    // ground stripes
+    ctx.fillStyle = '#d6d6d6';
+    for (let x = -((Math.floor(distance)) % 30); x < W; x+=30) {
+      ctx.fillRect(x, GROUND_Y+34, 18, 6);
+    }
+
+    // obstacles
+    obstacles.forEach(o => {
+      if (o.type === 'cactus') {
+        drawCactus(o.x, o.y, o.w, o.h);
+      } else {
+        drawBird(o.x, o.y, o.w, o.h, nowMs);
+      }
+    });
+
+    // dino (simple original sprite)
+    ctx.save();
+    // wobble effect
+    if (dino.wobble > 0) {
+      ctx.translate(Math.sin(dino.wobble*0.4) * 2, Math.cos(dino.wobble*0.3)*1.2);
+      dino.wobble -= 0.6;
+    }
+
+    drawDino(dino.x, dino.y, dino.w, dino.h, dino.frame, !dino.onGround);
+    ctx.restore();
+
+    // particles
+    particles.forEach(p => {
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 2.2, 0, Math.PI*2);
+      ctx.fill();
+    });
+
+    // HUD
+    document.getElementById('score').textContent = `Score: ${score}  •  High: ${high}`;
+
+    // if cutscene running, overlay it
+    if (finalTriggered) drawCutscene();
+  }
+
+  function drawDino(x,y,w,h,frame,air){
+    // body
+    ctx.fillStyle = '#2b2f3a';
+    roundRect(ctx, x, y, w, h, 8, true, false);
+    // belly
+    ctx.fillStyle = '#92c17b';
+    roundRect(ctx, x+6, y+12, w-12, h-16, 6, true, false);
+    // eye
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.ellipse(x + w - 16, y + 12, 6, 6, 0, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#1d1f23'; ctx.fillRect(x + w - 18, y + 12, 4, 4);
+    // legs (simple running animation)
+    ctx.fillStyle = '#2b2f3a';
+    const legOffset = (air ? 0 : (frame === 0 ? 2 : -2));
+    ctx.fillRect(x + 8, y + h - 6 + legOffset, 8, 6);
+    ctx.fillRect(x + w - 18, y + h - 6 - legOffset, 8, 6);
+    // tail
+    ctx.fillRect(x - 8, y + 12, 8, 8);
+  }
+
+  // cactus: stylized
+  function drawCactus(x,y,w,h){
+    ctx.fillStyle = '#3aa04c';
+    roundRect(ctx, x, y, w, h, 5, true, false);
+    // arms
+    ctx.fillRect(x - 6, y + 10, 8, 6);
+    ctx.fillRect(x + w - 2, y + 4, 8, 6);
+    // darker stripes
+    ctx.fillStyle = '#2f8a3b';
+    ctx.fillRect(x+3, y+6, 3, h-10);
+    ctx.fillRect(x+12, y+6, 3, h-10);
+  }
+
+  // bird: simple flapping (use global time to animate wing)
+  function drawBird(x,y,w,h, nowMs){
+    ctx.save();
+    ctx.translate(x, y);
+    // body
+    ctx.fillStyle = '#2b2f3a';
+    ctx.beginPath(); ctx.ellipse(10, 8, 12, 8, 0, 0, Math.PI*2); ctx.fill();
+    // beak
+    ctx.fillStyle = '#ffb74d';
+    ctx.beginPath(); ctx.moveTo(20,8); ctx.lineTo(26,6); ctx.lineTo(26,10); ctx.fill();
+    // wing (flap depends on time)
+    ctx.fillStyle = '#1f1f1f';
+    const wing = Math.sin((nowMs || performance.now()) / 120) * 6;
+    ctx.beginPath(); ctx.ellipse(8, 8+wing*0.08, 6, 4, -wing*0.03, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+
+  function roundRect(ctx, x, y, w, h, r, fill, stroke) {
+    if (r === undefined) r = 5;
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+    if (fill) ctx.fill();
+    if (stroke) ctx.stroke();
+  }
+
+  // cutscene drawing
+  function drawCutscene(){
+    // dim background
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(0,0,W,H);
+    // scene area
+    const cx = W/2, cy = H/2 + 10;
+    ctx.fillStyle = '#fff';
+    roundRect(ctx, cx-340, cy-90, 680, 160, 12, true, false);
+
+    // simple wedding scene:
+    const leftX = cx-220, centerX = cx, rightX = cx+200, yBase = cy+20;
+
+    // draw our dino (left) - smaller and looking
+    drawSceneDino(leftX-20, yBase-40, '#2b2f3a', false, true);
+    // draw queen (center) with crown
+    drawSceneDino(centerX-10, yBase-60, '#d95a88', true, false);
+    // small crown
+    ctx.fillStyle = '#ffdd57';
+    ctx.beginPath();
+    ctx.moveTo(centerX+4, yBase-92);
+    ctx.lineTo(centerX+14, yBase-66);
+    ctx.lineTo(centerX-10, yBase-72);
+    ctx.closePath();
+    ctx.fill();
+
+    // groom dino (right) - happy posture
+    drawSceneDino(rightX-20, yBase-40, '#4a7bd6', false, false);
+
+    // text lines depending on cutsceneProgress
+    ctx.fillStyle = '#222';
+    ctx.font = '20px system-ui';
+    ctx.textAlign = 'center';
+    const t = cutsceneProgress;
+    if (t < 1.3) {
+      ctx.fillText('You reached the kingdom...', cx, cy - 46);
+    } else if (t < 2.6) {
+      ctx.fillText('She looks beautiful...', cx, cy - 46);
+    } else if (t < 4.2) {
+      ctx.fillText('...and she is marrying another.', cx, cy - 46);
+    } else {
+      ctx.fillText('But the run goes on.', cx, cy - 46);
+      ctx.font = '16px system-ui';
+      ctx.fillText('Press R to restart.', cx, cy + 52);
+    }
+  }
+
+  function drawSceneDino(x, y, color, isQueen=false, lookSad=false) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = color;
+    roundRect(ctx, 0, 0, 84, 60, 10, true, false);
+    ctx.fillStyle = '#f0d8d8';
+    roundRect(ctx, 10, 16, 64, 32, 8, true, false);
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(64, 12, 6, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#111';
+    ctx.fillRect(62, 10, 4, 4);
+    if (isQueen) {
+      ctx.fillStyle = '#ffd54a';
+      ctx.fillRect(34, -26, 16, 8);
+    }
+    ctx.strokeStyle = '#2b2b2b';
+    ctx.beginPath();
+    if (lookSad) ctx.moveTo(64, 28), ctx.quadraticCurveTo(58, 32, 54, 28);
+    else ctx.moveTo(54, 28), ctx.quadraticCurveTo(60, 32, 66, 28);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // restart game
+  function restart() {
+    obstacles = [];
+    particles = [];
+    spawnTimer = 0.6;
+    distance = 0;
+    speed = BASE_SPEED;
+    score = 0;
+    finalTriggered = false;
+    cutsceneProgress = 0;
+    running = false;
+    dino.x = 80; dino.y = GROUND_Y - dino.h; dino.vy = 0; dino.onGround = true; dino.wobble = 0;
+    overlay.style.display = '';
+  }
+
+  // main loop
+  function loop(now) {
+    const nowMs = now || performance.now();
+    const dt = Math.min(0.05, (nowMs - lastTime) / 1000); // clamp to avoid big jumps
+    lastTime = nowMs;
+    if (running) update(dt);
+    draw(nowMs);
+    requestAnimationFrame(loop);
+  }
+
+  // start
+  spawnTimer = 0.6;
+  lastTime = performance.now();
+  requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
